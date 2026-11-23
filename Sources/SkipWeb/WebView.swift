@@ -17,6 +17,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat.startActivity
 
+import java.lang.ref.WeakReference
 import android.webkit.WebViewClient
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -699,7 +700,6 @@ private final class LinkHrefHandler: android.os.Handler {
 final class SkipWebChromeClient : android.webkit.WebChromeClient {
     let webView: WebView
     let webEngine: WebEngine
-    private var childEnginesByWebViewHash: [Int32: WebEngine] = [:]
 
     init(webView: WebView, webEngine: WebEngine) {
         self.webView = webView
@@ -794,9 +794,9 @@ final class SkipWebChromeClient : android.webkit.WebChromeClient {
             return false
         }
 
+        childEngine.androidPopupOpener = WeakReference(self)
         transport.setWebView(childEngine.webView)
         resultMsg.sendToTarget()
-        childEnginesByWebViewHash[childEngine.webView.hashCode()] = childEngine
         return true
     }
 
@@ -804,13 +804,16 @@ final class SkipWebChromeClient : android.webkit.WebChromeClient {
         defer {
             super.onCloseWindow(window)
         }
-        guard let childEngine = childEnginesByWebViewHash.removeValue(forKey: window.hashCode()) else {
-            return
-        }
-        if let closeWindowHandler = webEngine.configuration.androidCloseWindowHandler {
-            closeWindowHandler(self.webView, childEngine)
+        guard let client = window.webViewClient as? AndroidEngineWebViewClient,
+              let child = client.engine, let opener = child.androidPopupOpener else { return }
+        child.androidPopupOpener = nil
+        // A mounted child receives close on its own chrome client. Prefer the original owner
+        // while it is alive, and allow the current owner to handle close after an opener remount.
+        let owner = opener.get() ?? self
+        if let closeWindowHandler = owner.webEngine.configuration.androidCloseWindowHandler {
+            closeWindowHandler(owner.webView, child)
         } else {
-            webEngine.configuration.uiDelegate?.webViewDidClose(self.webView, child: childEngine)
+            owner.webEngine.configuration.uiDelegate?.webViewDidClose(owner.webView, child: child)
         }
     }
 }
@@ -846,7 +849,7 @@ extension WebView : ViewRepresentable {
         webEngine.webView.addJavascriptInterface(MessageHandlerRouter(webEngine: webEngine), "skipWebAndroidMessageHandler")
         webEngine.installAndroidScriptMessageFacadeIfNeeded()
         webEngine.installAndroidDocumentStartUserScriptsIfNeeded()
-        if config.uiDelegate != nil || config.androidCreateWindowHandler != nil {
+        if config.uiDelegate != nil || config.androidCreateWindowHandler != nil || webEngine.androidPopupOpener != nil {
             webEngine.webView.webChromeClient = SkipWebChromeClient(webView: self, webEngine: webEngine)
         } else {
             webEngine.webView.webChromeClient = android.webkit.WebChromeClient()

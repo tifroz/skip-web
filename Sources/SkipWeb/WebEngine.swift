@@ -1737,6 +1737,9 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     private lazy var androidInternalWebViewClient = AndroidEngineWebViewClient(engine: self)
     private var androidEmbeddedNavigationClient: android.webkit.WebViewClient?
     private var androidLegacyNavigationDelegate: WebEngineDelegate?
+    /// Routes a child's native close notification without making the opener own its children.
+    var androidPopupOpener: WeakReference<SkipWebChromeClient>?
+    private var destroyPopupOnDetach = false
     private var androidPendingPageLoadCallbacks: [UUID: (Result<Void, Error>) -> Void] = [:]
     private var androidScriptMessageFacadeHandler: ScriptHandler?
     private var androidUserScriptHandlers: [ScriptHandler] = []
@@ -1810,7 +1813,27 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     }
 
     #if SKIP
-    /// Idempotent teardown shared by explicit profile retirement and persistent-cache eviction.
+    /// Permanently closes an Android child window when its owner rejects or closes it.
+    /// A mounted child finishes detaching before its native WebView is destroyed.
+    public func closeAndroidPopup() {
+        guard !persistentOwnershipEnded else { return }
+        androidPopupOpener = nil
+        endPersistentOwnership()
+        destroyPopupOnDetach = true
+        if !webView.isAttachedToWindow { scheduleClosedPopupDestruction() }
+    }
+
+    /// Leaves framework navigation and detach callbacks before destroying the child.
+    fileprivate func scheduleClosedPopupDestruction() {
+        guard destroyPopupOnDetach else { return }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            if !self.nativeViewRetired && !self.webView.isAttachedToWindow {
+                self.destroyNativeView()
+            }
+        }
+    }
+
+    /// Idempotent teardown shared by profile retirement, popup closure and persistent-cache eviction.
     func destroyNativeView() {
         if nativeViewRetired { return }
         nativeViewRetired = true
@@ -1971,6 +1994,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
 
     /// Cancels scheduled and in-flight navigation, resolving a waiting load with cancellation.
     public func stopLoading() {
+        guard !nativeViewRetired else { return }
         cancelHTTPAuthenticationRequests()
         pendingURLLoadID = nil
         scheduledLoad?.cancel()
@@ -4223,6 +4247,7 @@ private final class AndroidLinkMenuAttachmentListener: android.view.View.OnAttac
 
     override func onViewDetachedFromWindow(view: android.view.View) {
         engine?.linkMenuGeneration += 1
+        engine?.scheduleClosedPopupDestruction()
     }
 }
 
