@@ -7,6 +7,83 @@ import WebKit
 /// Checks compiled WebKit behavior, since accepted rule JSON can still match no domains.
 @MainActor
 final class WebContentBlockerWhitelistTests: XCTestCase {
+    private final class RecordingController: WKUserContentController {
+        var removedLists = 0
+        override func remove(_ contentRuleList: WKContentRuleList) {
+            removedLists += 1
+            super.remove(contentRuleList)
+        }
+    }
+
+    func testSharedControllerKeepsItsInstalledRulesDuringAnAllowedLoad() async throws {
+        let server = try WebsiteDataTestServer()
+        let url = try await server.start()
+        defer { server.stop() }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try #"[{"trigger":{"url-filter":"unused"},"action":{"type":"block"}}]"#
+            .write(to: file, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let controller = RecordingController()
+        let nativeConfig = WKWebViewConfiguration()
+        nativeConfig.userContentController = controller
+        let config = WebEngineConfiguration(contentBlockers: .init(iOSRuleListPaths: [file.path]))
+        config.mainFrameNavigationPolicy = { _, _, _ in .allow }
+        let first = WebEngine(configuration: config, webView: WKWebView(frame: .zero, configuration: nativeConfig))
+        var sibling: WebEngine? = WebEngine(configuration: config, webView: WKWebView(frame: .zero, configuration: nativeConfig))
+        try await first.load(url: url)
+        withExtendedLifetime(sibling) {}
+        XCTAssertEqual(controller.removedLists, 0)
+        sibling = nil
+        try await first.load(url: url)
+        XCTAssertGreaterThan(controller.removedLists, 0)
+    }
+
+    func testPermittedDocumentStillAppliesItsCosmeticRules() async throws {
+        let server = try WebsiteDataTestServer()
+        let url = try await server.start()
+        defer { server.stop() }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let rules = """
+        [
+          {"trigger":{"url-filter":"fixture$","resource-type":["document"]},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"fixture$","resource-type":["document"]},"action":{"type":"css-display-none","selector":"body"}}
+        ]
+        """
+        try rules.write(to: file, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let config = WebEngineConfiguration(contentBlockers: .init(iOSRuleListPaths: [file.path]))
+        config.mainFrameNavigationPolicy = { _, _, _ in .allow }
+        let engine = WebEngine(configuration: config)
+        try await engine.load(url: url)
+        XCTAssertEqual(server.requestCount(for: "/fixture"), 1)
+        let display = try await engine.webView.evaluateJavaScript("getComputedStyle(document.body).display")
+        XCTAssertEqual(display as? String, "none")
+    }
+
+    func testPermittedDocumentKeepsSubresourceAndChildFrameBlocks() throws {
+        let source = """
+        [
+          {"trigger":{"url-filter":"all"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"top","load-context":["top-frame"],"resource-type":["document","image"]},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"exception"},"action":{"type":"ignore-previous-rules"}}
+        ]
+        """
+        let variant = WebContentBlockerConfiguration.augmentedIOSRuleListContent(source,
+            whitelistedDomains: [], allowTopDocument: true)
+        let rules = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(variant.utf8)) as? [[String: Any]])
+        let triggers = rules.compactMap { $0["trigger"] as? [String: Any] }
+        XCTAssertEqual(triggers.compactMap { $0["url-filter"] as? String }, ["all", "top", "exception"],
+            "A rule list at WebKit's size limit must still fit after excluding top documents")
+        guard triggers.count == 3 else { return }
+        let subresources = try XCTUnwrap(triggers[0]["resource-type"] as? [String])
+        XCTAssertTrue(subresources.contains("raw"))
+        XCTAssertFalse(subresources.contains("document"))
+        XCTAssertFalse(subresources.contains("top-document"))
+        XCTAssertTrue(subresources.contains("child-document"))
+        XCTAssertEqual(triggers[1]["load-context"] as? [String], ["top-frame"])
+        XCTAssertEqual(triggers[1]["resource-type"] as? [String], ["image"])
+    }
+
     func testCompiledExemptionsMatchExactAndSubdomainPages() async throws {
         let cases: [(String, [String], String)] = [
             ("video.example.com", [], "none"),
