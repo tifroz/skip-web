@@ -1,4 +1,5 @@
 // Copyright 2024–2026 Skip
+// SPDX-License-Identifier: MPL-2.0
 #if os(iOS) && !SKIP
 import XCTest
 import WebKit
@@ -53,25 +54,122 @@ final class WebEngineNavigationDelegateTests: XCTestCase {
         let finalURL = try await server.start()
         defer { server.stop() }
         let initialURL = finalURL.deletingLastPathComponent().appendingPathComponent("redirect")
-        let delegate = RecordingNavigationDelegate()
-        delegate.rejectedURL = finalURL
-        let config = WebEngineConfiguration(navigationDelegate: delegate)
-        var redirects: [WebMainFrameNavigationOrigin] = []
-        config.mainFrameNavigationPolicy = { _, url, origin in
-            if url == initialURL { return .allowUserNavigation }
-            redirects.append(origin)
+        var origins: [WebMainFrameNavigationOrigin] = []
+        let decided = expectation(description: "Redirect decision")
+        let delegate = NavigationPolicyRecorder { url, origin in
+            origins.append(origin)
+            if url == initialURL { return .allow }
+            decided.fulfill()
             return .performDefaultHandling
         }
-        let engine = WebEngine(configuration: config)
-        do {
-            try await engine.load(url: initialURL)
-            XCTFail("The delegate rejected the final URL")
-        } catch {
-            XCTAssertEqual((error as NSError).domain, "WebKitErrorDomain")
-        }
-        XCTAssertEqual(redirects, [.redirectOfUserNavigation])
-        XCTAssertEqual(delegate.requestedURLs, [finalURL])
+        delegate.rejectLegacyURL = finalURL
+        let engine = WebEngine(configuration: WebEngineConfiguration(navigationDelegate: delegate))
+        let navigator = WebViewNavigator()
+        navigator.webEngine = engine
+        navigator.loadUserSelectedURL(initialURL)
+        await fulfillment(of: [decided], timeout: 5)
+        XCTAssertEqual(origins, [.hostCommand, .redirectOfUserNavigation])
+        XCTAssertEqual(delegate.actionURLs + delegate.responseURLs, [initialURL, finalURL])
+        if #unavailable(iOS 27) { XCTAssertEqual(delegate.responseURLs, [finalURL]) }
+        XCTAssertEqual(delegate.legacyURLs, [finalURL])
         XCTAssertNil(engine.committedNavigationURL)
+    }
+
+    @MainActor
+    func testMirroredPopupPreservesOpenerLinkObserverOnNextDocument() async throws {
+        let shared = WKWebViewConfiguration()
+        let config = WebEngineConfiguration()
+        config.navigationDelegate = NavigationPolicyRecorder()
+        let opener = WebEngine(configuration: config, webView: WKWebView(frame: .zero, configuration: shared))
+        opener.updateUserScripts()
+        let child = WebEngine(configuration: config.popupChildMirroredConfiguration(),
+                              webView: WKWebView(frame: .zero, configuration: shared))
+        child.updateUserScripts()
+        try await opener.load(url: XCTUnwrap(URL(string: "about:blank")))
+        let hasObserver = try await opener.webView.callAsyncJavaScript(
+            "return typeof globalThis.consumeSkipWebLink === 'function'",
+            arguments: [:], in: nil, contentWorld: .world(name: "SkipWeb.LinkActivation"))
+        XCTAssertEqual(hasObserver as? Bool, true)
+        withExtendedLifetime(child) {}
+    }
+
+    @MainActor
+    func testRejectedRedirectClearsMountedLoadingState() async throws {
+        let server = try WebsiteDataTestServer()
+        let destination = try await server.start()
+        defer { server.stop() }
+        let initial = destination.deletingLastPathComponent().appendingPathComponent("redirect")
+        let config = WebEngineConfiguration()
+        var rejected: [URL] = []
+        config.navigationDelegate = NavigationPolicyRecorder { url, _ in
+            if url == initial { return .allow }
+            rejected.append(url)
+            return .cancel
+        }
+        let navigator = WebViewNavigator()
+        let state = WebViewState()
+        let coordinator = WebView(configuration: config, navigator: navigator, state: .constant(state)).makeCoordinator()
+        let engine = WebEngine(configuration: config)
+        navigator.webEngine = engine
+        WebEngine.bindNavigationDelegate(coordinator, to: engine.webView)
+        _ = try? await engine.load(url: initial)
+
+        XCTAssertEqual(rejected, [destination])
+        XCTAssertNil(engine.committedNavigationURL)
+        XCTAssertFalse(state.isProvisionallyNavigating)
+        XCTAssertFalse(state.isLoading)
+    }
+
+    @MainActor
+    func testSupersededResponsePreservesReplacementLoadingState() async throws {
+        guard #available(iOS 27, *) else { throw XCTSkip("Requires navigation identity on a WebKit response") }
+        let server = try WebsiteDataTestServer()
+        let firstURL = try await server.start()
+        defer { server.stop() }
+        let started = expectation(description: "Replacement request started")
+        let nativeConfig = WKWebViewConfiguration()
+        nativeConfig.setURLSchemeHandler(StalledSchemeHandler(started: started), forURLScheme: "pending-test")
+        let view = WKWebView(frame: .zero, configuration: nativeConfig)
+        let recorder = ResponseRecorder()
+        view.navigationDelegate = recorder
+        view.load(URLRequest(url: firstURL))
+        await fulfillment(of: [recorder.finished], timeout: 5)
+        let firstResponse = try XCTUnwrap(recorder.response)
+
+        let config = WebEngineConfiguration()
+        config.navigationDelegate = NavigationPolicyRecorder()
+        let engine = WebEngine(configuration: config, webView: view)
+        let navigator = WebViewNavigator()
+        navigator.webEngine = engine
+        let state = WebViewState()
+        let coordinator = WebView(configuration: config, navigator: navigator, state: .constant(state)).makeCoordinator()
+        WebEngine.bindNavigationDelegate(coordinator, to: view)
+        view.load(URLRequest(url: try XCTUnwrap(URL(string: "pending-test://replacement"))))
+        defer { view.stopLoading() }
+        await fulfillment(of: [started], timeout: 5)
+        XCTAssertTrue(state.isLoading)
+        XCTAssertTrue(state.isProvisionallyNavigating)
+
+        // Deliver the earlier response while the replacement is still provisional.
+        let policy = await coordinator.webView(view, decidePolicyFor: firstResponse)
+        XCTAssertEqual(policy, .cancel)
+        XCTAssertTrue(state.isLoading)
+        XCTAssertTrue(state.isProvisionallyNavigating)
+    }
+
+    @MainActor
+    private final class ResponseRecorder: NSObject, WKNavigationDelegate {
+        let finished = XCTestExpectation(description: "First navigation finished")
+        var response: WKNavigationResponse?
+
+        func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+            self.response = response
+            return .allow
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            finished.fulfill()
+        }
     }
 
     @MainActor
@@ -79,25 +177,50 @@ final class WebEngineNavigationDelegateTests: XCTestCase {
         let target = try XCTUnwrap(URL(string: "https://example.test/watch"))
         let configuration = WebEngineConfiguration()
         var origins: [WebMainFrameNavigationOrigin] = []
-        configuration.mainFrameNavigationPolicy = { _, _, origin in
+        configuration.navigationDelegate = NavigationPolicyRecorder { _, origin in
             origins.append(origin)
-            return origin == .hostCommand ? .allowUserNavigation : .performDefaultHandling
+            return origin == .hostCommand ? .allow : .performDefaultHandling
         }
         let engine = WebEngine(configuration: configuration)
         engine.prepareHostNavigation(target)
-        XCTAssertEqual(engine.mainFrameDecision(for: target, origin: .page), .allowUserNavigation)
+        XCTAssertEqual(engine.mainFrameDecision(for: target, origin: .page), .allow)
         XCTAssertTrue(engine.followsUserNavigation)
         engine.endMainFrameNavigation(committed: target)
         XCTAssertFalse(engine.followsUserNavigation)
         XCTAssertEqual(engine.mainFrameDecision(for: target, origin: .page), .performDefaultHandling)
         XCTAssertEqual(origins, [.hostCommand, .page])
-        XCTAssertNil(configuration.popupChildMirroredConfiguration().mainFrameNavigationPolicy)
+        let child = configuration.popupChildMirroredConfiguration()
+        XCTAssertNil(child.navigationPolicyDelegate)
+        child.navigationDelegate = configuration.navigationDelegate
+        XCTAssertNotNil(child.navigationPolicyDelegate)
+    }
+
+    @MainActor
+    func testDocumentExceptionForPageNavigationDoesNotAuthorizeItsRedirects() throws {
+        let delegate = NavigationPolicyRecorder { _, _ in .allowWithContentBlockingException }
+        let engine = WebEngine(configuration: WebEngineConfiguration(navigationDelegate: delegate))
+        let url = try XCTUnwrap(URL(string: "https://example.test/watch"))
+        XCTAssertEqual(engine.mainFrameDecision(for: url, origin: .page), .allowWithContentBlockingException)
+        XCTAssertFalse(engine.followsUserNavigation)
+    }
+
+    @MainActor
+    func testOtherSchemesUseLegacyHandlingAndEndUserNavigation() throws {
+        let delegate = NavigationPolicyRecorder { _, _ in .allow }
+        let engine = WebEngine(configuration: WebEngineConfiguration(navigationDelegate: delegate))
+        let https = try XCTUnwrap(URL(string: "https://example.test/watch"))
+        let blank = try XCTUnwrap(URL(string: "about:blank"))
+        XCTAssertEqual(engine.mainFrameDecision(for: https, origin: .confirmedLink), .allow)
+        XCTAssertTrue(engine.followsUserNavigation)
+        XCTAssertEqual(engine.mainFrameDecision(for: blank, origin: .page), .performDefaultHandling)
+        XCTAssertFalse(engine.followsUserNavigation)
+        XCTAssertEqual(delegate.actionURLs, [https])
     }
 
     @MainActor
     func testFailureOfReplacedNavigationPreservesCurrentPermission() throws {
         let config = WebEngineConfiguration()
-        config.mainFrameNavigationPolicy = { _, _, _ in .allowUserNavigation }
+        config.navigationDelegate = NavigationPolicyRecorder { _, _ in .allow }
         let engine = WebEngine(configuration: config)
         let delegate = try XCTUnwrap(engine.webView.navigationDelegate)
         let first = try XCTUnwrap(engine.webView.loadHTMLString("one", baseURL: nil))
@@ -122,8 +245,8 @@ final class WebEngineNavigationDelegateTests: XCTestCase {
         let url = try await server.start()
         defer { server.stop() }
         let config = WebEngineConfiguration()
-        config.mainFrameNavigationPolicy = { _, _, origin in
-            origin == .hostCommand ? .allowUserNavigation : .cancel
+        config.navigationDelegate = NavigationPolicyRecorder { _, origin in
+            origin == .hostCommand ? .allow : .cancel
         }
         let engine = WebEngine(configuration: config)
         let old = try XCTUnwrap(WKWebView().loadHTMLString("previous", baseURL: nil))
@@ -163,7 +286,7 @@ final class WebEngineNavigationDelegateTests: XCTestCase {
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
-            XCTAssertTrue(engine.shouldCancelMainFrameResponse(response) { _ in false })
+            XCTAssertEqual(engine.mainFrameResponsePolicy(response) { _ in false }, .cancelCurrent)
             checked.fulfill()
             return .cancel
         }

@@ -1,4 +1,5 @@
 // Copyright 2023-2026 Skip
+// SPDX-License-Identifier: MPL-2.0
 #if os(iOS) && !SKIP
 import XCTest
 import WebKit
@@ -27,7 +28,7 @@ final class WebContentBlockerWhitelistTests: XCTestCase {
         let nativeConfig = WKWebViewConfiguration()
         nativeConfig.userContentController = controller
         let config = WebEngineConfiguration(contentBlockers: .init(iOSRuleListPaths: [file.path]))
-        config.mainFrameNavigationPolicy = { _, _, _ in .allow }
+        config.navigationDelegate = NavigationPolicyRecorder { _, _ in .allowWithContentBlockingException }
         let first = WebEngine(configuration: config, webView: WKWebView(frame: .zero, configuration: nativeConfig))
         var sibling: WebEngine? = WebEngine(configuration: config, webView: WKWebView(frame: .zero, configuration: nativeConfig))
         try await first.load(url: url)
@@ -52,12 +53,60 @@ final class WebContentBlockerWhitelistTests: XCTestCase {
         try rules.write(to: file, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: file) }
         let config = WebEngineConfiguration(contentBlockers: .init(iOSRuleListPaths: [file.path]))
-        config.mainFrameNavigationPolicy = { _, _, _ in .allow }
+        config.navigationDelegate = NavigationPolicyRecorder { _, _ in .allowWithContentBlockingException }
         let engine = WebEngine(configuration: config)
         try await engine.load(url: url)
         XCTAssertEqual(server.requestCount(for: "/fixture"), 1)
         let display = try await engine.webView.evaluateJavaScript("getComputedStyle(document.body).display")
         XCTAssertEqual(display as? String, "none")
+    }
+
+    func testDefaultRedirectWithOnlySubresourceBlocksCanCommit() async throws {
+        try await checkDefaultRedirect(blockedResourceType: "image", shouldCommit: true)
+    }
+
+    func testDefaultRedirectStillHonorsDocumentBlocks() async throws {
+        try await checkDefaultRedirect(blockedResourceType: "document", shouldCommit: false)
+    }
+
+    private func checkDefaultRedirect(blockedResourceType: String, shouldCommit: Bool) async throws {
+        let server = try WebsiteDataTestServer()
+        let destination = try await server.start()
+        defer { server.stop() }
+        let initial = destination.deletingLastPathComponent().appendingPathComponent("redirect")
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try #"[{"trigger":{"url-filter":"fixture$","resource-type":["\#(blockedResourceType)"]},"action":{"type":"block"}}]"#
+            .write(to: file, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let config = WebEngineConfiguration(contentBlockers: .init(iOSRuleListPaths: [file.path]))
+        config.navigationDelegate = NavigationPolicyRecorder { target, _ in
+            target == initial ? .allowWithContentBlockingException : .allow
+        }
+        let engine = WebEngine(configuration: config)
+        if shouldCommit {
+            try await engine.load(url: initial)
+            XCTAssertEqual(engine.committedNavigationURL, destination)
+            XCTAssertEqual(server.requestCount(for: "/fixture"), 1)
+        } else {
+            do {
+                try await engine.load(url: initial)
+                XCTFail("The document rule should reject the destination")
+            } catch {
+                XCTAssertNil(engine.committedNavigationURL)
+            }
+        }
+    }
+
+    func testPermittedDocumentUsesOneRulePerBlockOnIOS18_6AndLater() throws {
+        let source = #"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#
+        let variant = WebContentBlockerConfiguration.augmentedIOSRuleList(source,
+            whitelistedDomains: [], allowTopDocument: true)
+        let rules = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(variant.content.utf8)) as? [[String: Any]])
+        if #available(iOS 18.6, *) {
+            XCTAssertEqual(rules.count, 1)
+        } else {
+            XCTAssertEqual(rules.count, 2)
+        }
     }
 
     func testPermittedDocumentKeepsSubresourceAndChildFrameBlocks() throws {
@@ -68,8 +117,8 @@ final class WebContentBlockerWhitelistTests: XCTestCase {
           {"trigger":{"url-filter":"exception"},"action":{"type":"ignore-previous-rules"}}
         ]
         """
-        let variant = WebContentBlockerConfiguration.augmentedIOSRuleListContent(source,
-            whitelistedDomains: [], allowTopDocument: true)
+        let variant = WebContentBlockerConfiguration.augmentedIOSRuleList(source,
+            whitelistedDomains: [], allowTopDocument: true, supportsChildDocument: true).content
         let rules = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(variant.utf8)) as? [[String: Any]])
         let triggers = rules.compactMap { $0["trigger"] as? [String: Any] }
         XCTAssertEqual(triggers.compactMap { $0["url-filter"] as? String }, ["all", "top", "exception"],
@@ -84,6 +133,18 @@ final class WebContentBlockerWhitelistTests: XCTestCase {
         XCTAssertEqual(triggers[1]["resource-type"] as? [String], ["image"])
     }
 
+    func testLegacyRuleSyntaxKeepsChildDocumentBlocks() throws {
+        let rules = #"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#
+        let result = WebContentBlockerConfiguration.augmentedIOSRuleList(rules, whitelistedDomains: [],
+            allowTopDocument: true, supportsChildDocument: false)
+        let output = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.content.utf8)) as? [[String: Any]])
+        let triggers = output.compactMap { $0["trigger"] as? [String: Any] }
+        XCTAssertFalse(result.content.contains("child-document"))
+        XCTAssertTrue(triggers.contains { ($0["resource-type"] as? [String])?.contains("image") == true })
+        XCTAssertTrue(triggers.contains { ($0["load-context"] as? [String]) == ["child-frame"]
+            && ($0["resource-type"] as? [String]) == ["document"] })
+    }
+
     func testCompiledExemptionsMatchExactAndSubdomainPages() async throws {
         let cases: [(String, [String], String)] = [
             ("video.example.com", [], "none"),
@@ -95,9 +156,9 @@ final class WebContentBlockerWhitelistTests: XCTestCase {
             ("example.com.evil.test", ["example.com", "*.example.com"], "none")
         ]
         for (host, domains, expected) in cases {
-            let content = WebContentBlockerConfiguration.augmentedIOSRuleListContent(
+            let content = WebContentBlockerConfiguration.augmentedIOSRuleList(
                 ##"[{"trigger":{"url-filter":".*"},"action":{"type":"css-display-none","selector":"#target"}}]"##,
-                whitelistedDomains: domains)
+                whitelistedDomains: domains).content
             let identifier = "whitelist-test-\(UUID().uuidString)"
             let ruleStore = WKContentRuleListStore.default()!
             let rule = try await ruleStore.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: content)

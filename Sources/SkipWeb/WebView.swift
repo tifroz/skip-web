@@ -1,4 +1,5 @@
 // Copyright 2024–2026 Skip
+// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 import SwiftUI
@@ -457,7 +458,9 @@ public final class WebViewNavigator: @unchecked Sendable {
         webEngine?.scheduleLoad(url: url)
     }
 
-    /// Loads the exact address selected by a user in the host UI.
+    /// Schedules a load for the exact address the user selected in the host UI, such as a bookmark.
+    /// The main-frame navigation policy receives `.hostCommand` for that destination.
+    /// Use `load(url:)` for automatic loads. Without an attached engine this method does nothing.
     @MainActor public func loadUserSelectedURL(_ url: URL) {
         webEngine?.scheduleLoad(url: url, userSelected: true)
     }
@@ -909,7 +912,10 @@ extension WebView : ViewRepresentable {
         webEngine.linkMenuGeneration += 1
         // Adopt the mounted owner's callbacks when reusing a prepared or popup engine.
         // In particular, a popup must not retain its parent's script-message delegate.
-        webEngine.configuration.mainFrameNavigationPolicy = config.mainFrameNavigationPolicy
+        if webEngine.configuration !== config {
+            webEngine.configuration.navigationDelegate = config.navigationDelegate
+            webEngine.configuration.usesInheritedNavigationDelegate = config.usesInheritedNavigationDelegate
+        }
         webEngine.configuration.scriptMessageDelegate = config.scriptMessageDelegate
         webEngine.configuration.httpAuthenticationHandler = config.httpAuthenticationHandler
         webEngine.configuration.uiDelegate = config.uiDelegate
@@ -2183,10 +2189,14 @@ extension WebViewCoordinator: WebNavigationDelegate {
         #if !SKIP
         suppressNextPageLoadPolicyCancellationFailure = false
 
-        let cancelled = navigator.webEngine?.shouldCancelMainFrameResponse(navigationResponse) { url in
+        let policy = navigator.webEngine?.mainFrameResponsePolicy(navigationResponse) { url in
             self.webView.shouldOverrideUrlLoading?(url, true) ?? false
-        }
-        if cancelled == true {
+        } ?? .allow
+        if policy != .allow {
+            if policy == .cancelCurrent {
+                state.isProvisionallyNavigating = false
+                state.isLoading = false
+            }
             suppressNextPageLoadPolicyCancellationFailure = true
             return .cancel
         }
